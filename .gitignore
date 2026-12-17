@@ -1,0 +1,11 @@
+node_modules/
+__pycache__/
+*.pyc
+*.log
+*.tar.gz
+transcripts.tar.gz
+wallet.json
+scores.json
+/out/
+/tmp/
+.DS_Store
