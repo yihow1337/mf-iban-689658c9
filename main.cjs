@@ -4,39 +4,35 @@
 // "<CC> VALID" / "<CC> INVALID" / "XX INVALID" lines to /output/<id>.out
 // (or $MAKEFUN_OUTPUT_DIR). Loaded by main.ts, the entrypoint.
 //
-// One pass over the bytes: spaces are skipped as they come, a-z is upper-cased
-// with a bit mask, and the mod-97 remainder is carried one character at a time
-// through a lookup table, so there is no BigInt, no string per line and no
-// division in the hot loop. The scan lives in a function, where every hot value
-// is a local rather than a module-level binding.
+// One pass over the bytes. Spaces are skipped and a-z upper-cased (with a bit
+// mask) as they come, and the mod-97 remainder is carried one character at a
+// time through a table of x % 97, so the hot loop holds no BigInt, no string
+// per line and no division. The account part is read first, which is already
+// the front of the rearranged number, and the four characters moved to the end
+// are folded in afterwards. The scan lives in a function, so every value it
+// touches is a local rather than a module-level binding.
 
 const { readFileSync, readdirSync, writeFileSync } = require('node:fs');
 
-// Tables, one entry per byte value.
-//
-// BODY[c] packs what a character of the account part contributes:
-// (multiplier << 7) | (value << 1) | counts-toward-the-length. A digit is
-// 10 * r + d, a letter (either case) 100 * r + (10..35), and a space is the
-// identity 1 * r + 0 that counts for no length, so skipping spaces needs no
-// branch of its own. An LF, and any byte that belongs in no IBAN (128 and up
-// included), is -1: the scan leaves the line there.
-const BODY = new Int16Array(256).fill(-1);
-// LET[c]: a letter's value 10..35, else -1 (digits included). DIG[c]: a digit's
-// value 0..9, else -1. These two carry the "two leading ASCII letters" and
-// "then two digits" rules for the four characters that are moved to the end.
+// VAL[c] = (multiplier << 6) | value: a digit contributes 10 * r + d, a letter
+// (either case) 100 * r + (10..35). Every other byte, 128 and up included, is
+// -1: no IBAN holds it. LET[c] is a letter's value 10..35, else -1 (digits
+// included), and DIG[c] a digit's value 0..9, else -1; those two carry the
+// "two leading ASCII letters, then two digits" rule for the four characters
+// that move to the end, where an LF or a space ends the line's answer early.
+const VAL = new Int16Array(256).fill(-1);
 const LET = new Int8Array(256).fill(-1);
 const DIG = new Int8Array(256).fill(-1);
 for (let d = 0; d < 10; d++) {
-  BODY[48 + d] = 1280 + 2 * d + 1;
+  VAL[48 + d] = 640 + d;
   DIG[48 + d] = d;
 }
 for (let l = 0; l < 26; l++) {
-  BODY[65 + l] = 12800 + 2 * (10 + l) + 1;
-  BODY[97 + l] = 12800 + 2 * (10 + l) + 1;
+  VAL[65 + l] = 6410 + l;
+  VAL[97 + l] = 6410 + l;
   LET[65 + l] = 10 + l;
   LET[97 + l] = 10 + l;
 }
-BODY[32] = 128;
 
 // M97[x] = x % 97 for every index the carry can reach: the remainder stays
 // under 97, so the largest is 96 * 100 + 35. Filled by counting, so the table
@@ -47,12 +43,28 @@ for (let x = 0, m = 0; x < 9700; x++) {
   if (++m === 97) m = 0;
 }
 
+// "VALID\n" and "INVALID\n" as the doubles that write those bytes in one
+// unaligned 8-byte store (little-endian; neither pattern is a NaN, so no bit
+// of it is canonicalised away). The two bytes of padding after "VALID\n" fall
+// inside the next answer, or inside the slack past the last one.
+const scratch = new ArrayBuffer(8);
+const scratchBytes = new Uint8Array(scratch);
+const scratchView = new DataView(scratch);
+function asDouble(text) {
+  scratchBytes.fill(0);
+  for (let k = 0; k < text.length; k++) scratchBytes[k] = text.charCodeAt(k);
+  return scratchView.getFloat64(0, true);
+}
+const D_VALID = asDouble('VALID\n');
+const D_INVALID = asDouble('INVALID\n');
+
 /**
- * Answer every line of b[start..len) into out, and return the bytes written.
- * The tables come in as arguments so that they, like everything else the loop
- * touches, are locals of this function.
+ * Answer every line of b[start..len) into out (dv is a view of the same bytes)
+ * and return the number of bytes written. The tables come in as arguments so
+ * that they, like everything else the loop touches, are locals of this
+ * function.
  */
-function run(b, start, len, out, BODY, LET, DIG, M97) {
+function run(b, start, len, out, dv, D_VALID, D_INVALID, VAL, LET, DIG, M97) {
   let i = start;
   let o = 0;
   while (i < len) {
@@ -66,14 +78,7 @@ function run(b, start, len, out, BODY, LET, DIG, M97) {
       out[o] = 88;
       out[o + 1] = 88;
       out[o + 2] = 32;
-      out[o + 3] = 73;
-      out[o + 4] = 78;
-      out[o + 5] = 86;
-      out[o + 6] = 65;
-      out[o + 7] = 76;
-      out[o + 8] = 73;
-      out[o + 9] = 68;
-      out[o + 10] = 10;
+      dv.setFloat64(o + 3, D_INVALID, true);
       o += 11;
       continue;
     }
@@ -86,14 +91,7 @@ function run(b, start, len, out, BODY, LET, DIG, M97) {
       out[o] = 88;
       out[o + 1] = 88;
       out[o + 2] = 32;
-      out[o + 3] = 73;
-      out[o + 4] = 78;
-      out[o + 5] = 86;
-      out[o + 6] = 65;
-      out[o + 7] = 76;
-      out[o + 8] = 73;
-      out[o + 9] = 68;
-      out[o + 10] = 10;
+      dv.setFloat64(o + 3, D_INVALID, true);
       o += 11;
       continue;
     }
@@ -116,25 +114,25 @@ function run(b, start, len, out, BODY, LET, DIG, M97) {
         if (c !== 10) while (b[i++] !== 10);
         break check;
       }
-      // The account part, left to right: already the front of the rearranged
-      // number, so its remainder is carried straight through.
+      // The account part, left to right.
       let r = 0;
       let n = 4;
       for (;;) {
         c = b[i++];
-        const e = BODY[c];
-        if (e < 0) break;
-        r = M97[r * (e >> 7) + ((e >> 1) & 63)];
-        n += e & 1;
-        if (n > 34) {
+        if (c === 32) continue;
+        if (c === 10) break;
+        const e = VAL[c];
+        if (e < 0) {
+          // A byte that belongs in no IBAN.
           while (b[i++] !== 10);
           break check;
         }
-      }
-      if (c !== 10) {
-        // A byte that belongs in no IBAN.
-        while (b[i++] !== 10);
-        break check;
+        r = M97[r * (e >> 6) + (e & 63)];
+        if (++n > 34) {
+          // Too long whatever follows.
+          while (b[i++] !== 10);
+          break check;
+        }
       }
       if (n < 15) break check;
       // Then the four characters moved to the end: CC and the check digits.
@@ -148,22 +146,10 @@ function run(b, start, len, out, BODY, LET, DIG, M97) {
     out[o + 1] = u1;
     out[o + 2] = 32;
     if (ok === 1) {
-      out[o + 3] = 86;
-      out[o + 4] = 65;
-      out[o + 5] = 76;
-      out[o + 6] = 73;
-      out[o + 7] = 68;
-      out[o + 8] = 10;
+      dv.setFloat64(o + 3, D_VALID, true);
       o += 9;
     } else {
-      out[o + 3] = 73;
-      out[o + 4] = 78;
-      out[o + 5] = 86;
-      out[o + 6] = 65;
-      out[o + 7] = 76;
-      out[o + 8] = 73;
-      out[o + 9] = 68;
-      out[o + 10] = 10;
+      dv.setFloat64(o + 3, D_INVALID, true);
       o += 11;
     }
   }
@@ -205,14 +191,18 @@ if (len > start && buf[len - 1] !== 10) {
 
 // At most 11 output bytes ("XX INVALID\n") per input line, and every line
 // carries at least its own LF, so this is always enough; the pages past what
-// is written are never touched.
+// is written are never touched. The 16 bytes of slack hold the tail of the
+// last answer's 8-byte store.
 const out = Buffer.allocUnsafe((len - start) * 11 + 16);
 const o = run(
   new Uint8Array(buf.buffer, buf.byteOffset, len),
   start,
   len,
   new Uint8Array(out.buffer, out.byteOffset, out.length),
-  BODY,
+  new DataView(out.buffer, out.byteOffset, out.length),
+  D_VALID,
+  D_INVALID,
+  VAL,
   LET,
   DIG,
   M97,
